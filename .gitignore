@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.DS_Store
+.Rhistory
+
+# Reference only: this directory has its own git history and campaign state.
+relaygent_past/

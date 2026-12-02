@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relaygent"
+version = "0.1.0"
+description = "A small MCP server for coordinating OpenCode/RAIN subagents from Claude Code"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["mcp==2.3.0"]
+
+[project.scripts]
+relaygent = "relaygent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
