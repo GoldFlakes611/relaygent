@@ -8,9 +8,9 @@ them, reading results, following up in the same provider session, and
 cancelling them. State is a single SQLite file; logs are plain JSONL. There is
 no daemon, broker, custom IPC layer, or verifier gate.
 
-This is a deliberate rewrite of the framework in `relaygent_past/`. That
-version was blocked at its P2 gate and had no MCP or real adapters yet. The
-`relaygent_past/` directory is kept only as reference.
+This is a deliberate rewrite of an earlier, heavily over-engineered attempt.
+That version was blocked at its P2 gate and had no MCP or real adapters yet; it
+was removed after this implementation replaced it.
 
 **New here? Read [GUIDE.md](GUIDE.md) for the full setup, workflows and tool
 reference.** This README is the quick reference.
