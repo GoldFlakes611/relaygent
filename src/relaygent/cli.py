@@ -12,6 +12,7 @@ import sys
 from . import __version__
 from .config import ConfigError, load, write_default
 from .manager import Manager, ManagerError
+from .permissions import trusted_summary
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -35,6 +36,7 @@ def _doctor() -> int:
         "default_workspace": str(settings.default_workspace),
         "max_concurrent": settings.max_concurrent,
         "auto_approve": settings.auto_approve,
+        "trusted": trusted_summary(settings),
         "models": {},
     }
     ok = True

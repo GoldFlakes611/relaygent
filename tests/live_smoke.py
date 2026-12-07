@@ -8,6 +8,9 @@ Optional environment:
     RELAYGENT_LIVE_MODEL=rain/api-deepseek-4.1-flash
     RELAYGENT_LIVE_WORKSPACE=/path/to/scratch
     RELAYGENT_LIVE_PROMPT="Reply with exactly: relaygent ok"
+
+An optional workspace must be inside the config's trusted.project_roots; the
+generated permission plan rejects anything outside that boundary.
 """
 
 import asyncio

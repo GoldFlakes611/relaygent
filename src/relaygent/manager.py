@@ -19,8 +19,9 @@ import time
 from typing import Any
 
 from . import opencode
+from . import permissions
 from .config import Settings
-from .store import Store, TERMINAL
+from .store import Store, TERMINAL, new_id
 
 
 class ManagerError(RuntimeError):
@@ -53,7 +54,11 @@ class Manager:
 
     # ------------------------------------------------------------------ spawn
 
-    def _validate(self, model: str, workspace: str | None, prompt: str) -> tuple[str, Path]:
+    def _validate(self, model: str, workspace: str | None, prompt: str,
+                  *, read_paths: list[str] | None,
+                  write_paths: list[str] | None,
+                  auto_approve: bool | None,
+                  shell_allowlist: list[str] | None) -> tuple[str, Path, permissions.PermissionPlan]:
         if model not in self.settings.models:
             allowed = ", ".join(sorted(self.settings.models))
             raise ManagerError(f"unknown model {model!r}; configured models: {allowed}")
@@ -68,9 +73,19 @@ class Manager:
             raise ManagerError(f"workspace does not exist: {path}") from None
         if not path.is_dir():
             raise ManagerError(f"workspace is not a directory: {path}")
-        return str(path), path
+        try:
+            plan = permissions.plan(
+                self.settings, path,
+                read_paths=read_paths, write_paths=write_paths,
+                auto_approve=auto_approve, shell_allowlist=shell_allowlist,
+            )
+        except permissions.PermissionError as error:
+            raise ManagerError(str(error)) from None
+        except OSError as error:
+            raise ManagerError(f"cannot prepare worker permissions: {error}") from None
+        return str(path), path, plan
 
-    def _argv(self, model: str, session_id: str | None) -> list[str]:
+    def _argv(self, model: str, session_id: str | None, auto_approve: bool) -> list[str]:
         argv = list(self.settings.models[model])
         executable = argv[0]
         resolved = shutil.which(executable) if not os.path.isabs(executable) else executable
@@ -80,7 +95,7 @@ class Manager:
         if "--standalone" not in argv and Path(resolved).name == "opencode":
             argv.append("--standalone")
         argv += ["run", "--format", "json", "--model", model]
-        if self.settings.auto_approve:
+        if auto_approve:
             argv.append("--auto")
         if session_id:
             argv += ["--session", session_id]
@@ -90,11 +105,20 @@ class Manager:
                     label: str | None = None, workspace: str | None = None,
                     timeout_seconds: int | None = None,
                     session_id: str | None = None,
-                    continued_from: str | None = None) -> dict[str, Any]:
+                    continued_from: str | None = None,
+                    read_paths: list[str] | None = None,
+                    write_paths: list[str] | None = None,
+                    auto_approve: bool | None = None,
+                    shell_allowlist: list[str] | None = None,
+                    _parent_permissions: dict | None = None) -> dict[str, Any]:
         if self.shutting_down:
             raise ManagerError("server is shutting down")
         model = model or self.settings.default_model
-        workspace_path, path = self._validate(model, workspace, prompt)
+        workspace_path, path, plan = self._validate(
+            model, workspace, prompt,
+            read_paths=read_paths, write_paths=write_paths,
+            auto_approve=auto_approve, shell_allowlist=shell_allowlist,
+        )
         if len(self.tasks) >= self.settings.max_concurrent:
             raise ManagerError(
                 f"concurrency limit reached ({self.settings.max_concurrent}); "
@@ -103,20 +127,41 @@ class Manager:
         timeout = self.settings.default_timeout_seconds if timeout_seconds is None else timeout_seconds
         if type(timeout) is not int or not 1 <= timeout <= 86_400:
             raise ManagerError("timeout_seconds must be an integer between 1 and 86400")
-        argv = self._argv(model, session_id)
+        argv = self._argv(model, session_id, plan.auto_approve)
 
         label = (label or "agent").strip() or "agent"
-        job_id = self.store.create(
-            label=label[:120], prompt=prompt, model=model, workspace=workspace_path,
-            timeout_seconds=timeout, continued_from=continued_from, session_id=session_id,
+        job_id = new_id()
+        try:
+            config_dir = permissions.write_worker_config(self.settings, job_id, plan)
+        except (OSError, permissions.PermissionError) as error:
+            raise ManagerError(f"cannot write worker permission config: {error}") from None
+        history = plan.history(config_dir)
+        changes = (
+            permissions.permission_changes(continued_from, _parent_permissions, history)
+            if continued_from is not None else None
         )
-        task = asyncio.create_task(self._run(job_id, argv, prompt, path, timeout))
+        self.store.create(
+            job_id=job_id, label=label[:120], prompt=prompt, model=model,
+            workspace=workspace_path, timeout_seconds=timeout,
+            continued_from=continued_from, session_id=session_id,
+            permissions=history, permission_changes=changes,
+        )
+        task = asyncio.create_task(
+            self._run(
+                job_id, argv, permissions.prompt_with_policy(prompt, plan),
+                path, timeout, permissions.worker_env(config_dir),
+            )
+        )
         self.tasks[job_id] = task
         task.add_done_callback(lambda done, jid=job_id: self.tasks.pop(jid, None))
         return self.snapshot(job_id)
 
     async def continue_job(self, job_id: str, prompt: str,
-                           timeout_seconds: int | None = None) -> dict[str, Any]:
+                           timeout_seconds: int | None = None,
+                           read_paths: list[str] | None = None,
+                           write_paths: list[str] | None = None,
+                           auto_approve: bool | None = None,
+                           shell_allowlist: list[str] | None = None) -> dict[str, Any]:
         job = self.store.get(job_id)
         if not job:
             raise ManagerError(f"unknown agent: {job_id}")
@@ -126,16 +171,39 @@ class Manager:
             raise ManagerError("agent has no provider session ID and cannot be continued")
         if self.store.session_busy(job["session_id"]):
             raise ManagerError("this agent session already has an active run")
+
+        parent_permissions = None
+        if job["permissions"]:
+            try:
+                parent_permissions = json.loads(job["permissions"])
+            except ValueError:
+                parent_permissions = None
+        if parent_permissions:
+            # Omitted values preserve the parent's effective permissions; the
+            # coordinator may still request a narrower or wider plan, which is
+            # re-validated against the trusted boundaries.
+            if read_paths is None:
+                read_paths = parent_permissions.get("read_paths")
+            if write_paths is None:
+                write_paths = parent_permissions.get("write_paths")
+            if auto_approve is None:
+                auto_approve = parent_permissions.get("auto_approve")
+            if shell_allowlist is None:
+                shell_allowlist = parent_permissions.get("shell_allowlist")
+
         return await self.spawn(
             prompt=prompt, model=job["model"], label=job["label"],
             workspace=job["workspace"], timeout_seconds=timeout_seconds,
             session_id=job["session_id"], continued_from=job_id,
+            read_paths=read_paths, write_paths=write_paths,
+            auto_approve=auto_approve, shell_allowlist=shell_allowlist,
+            _parent_permissions=parent_permissions,
         )
 
     # ------------------------------------------------------------------- run
 
     async def _run(self, job_id: str, argv: list[str], prompt: str, cwd: Path,
-                   timeout: int) -> None:
+                   timeout: int, env: dict[str, str] | None = None) -> None:
         log_path = self.settings.logs_dir / f"{job_id}.jsonl"
         err_path = self.settings.logs_dir / f"{job_id}.stderr"
         stderr_tail = bytearray()
@@ -152,7 +220,7 @@ class Manager:
             proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                start_new_session=True, limit=opencode.MAX_LINE,
+                start_new_session=True, limit=opencode.MAX_LINE, env=env,
             )
             self.procs[job_id] = proc
             self.store.started(job_id)
@@ -398,6 +466,16 @@ class Manager:
         }
         if job["usage"]:
             result["usage"] = json.loads(job["usage"])
+        if job["permissions"]:
+            try:
+                result["permissions"] = json.loads(job["permissions"])
+            except ValueError:
+                result["permissions"] = job["permissions"]
+        if job["permission_changes"]:
+            try:
+                result["permission_changes"] = json.loads(job["permission_changes"])
+            except ValueError:
+                result["permission_changes"] = job["permission_changes"]
         if output_chars:
             output = job["output"] or ""
             result["output"] = output[-output_chars:] if output_chars > 0 else output

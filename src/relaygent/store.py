@@ -33,7 +33,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at REAL,
     ended_at REAL,
     timeout_seconds INTEGER NOT NULL,
-    continued_from TEXT
+    continued_from TEXT,
+    permissions TEXT,
+    permission_changes TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at DESC);
 CREATE TABLE IF NOT EXISTS events (
@@ -63,10 +65,18 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
         try:
             self.path.chmod(0o600)
         except OSError:
             pass
+
+    def _migrate(self) -> None:
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        if "permissions" not in columns:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN permissions TEXT")
+        if "permission_changes" not in columns:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN permission_changes TEXT")
 
     @contextmanager
     def _tx(self):
@@ -82,15 +92,19 @@ class Store:
 
     def create(self, *, label: str, prompt: str, model: str, workspace: str,
                timeout_seconds: int, continued_from: str | None = None,
-               session_id: str | None = None) -> str:
-        job_id = new_id()
+               session_id: str | None = None, job_id: str | None = None,
+               permissions: dict | None = None,
+               permission_changes: dict | None = None) -> str:
+        job_id = job_id or new_id()
         with self._tx() as db:
             db.execute(
                 "INSERT INTO jobs (id, label, prompt, model, workspace, session_id, status,"
-                " created_at, timeout_seconds, continued_from)"
-                " VALUES (?,?,?,?,?,?,'queued',?,?,?)",
+                " created_at, timeout_seconds, continued_from, permissions, permission_changes)"
+                " VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?)",
                 (job_id, label, prompt, model, workspace, session_id,
-                 time.time(), timeout_seconds, continued_from),
+                 time.time(), timeout_seconds, continued_from,
+                 json.dumps(permissions) if permissions is not None else None,
+                 json.dumps(permission_changes) if permission_changes is not None else None),
             )
         return job_id
 

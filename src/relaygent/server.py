@@ -1,4 +1,4 @@
-"""MCP surface exposed to the coordinator (for example Claude Code)."""
+"""MCP surface exposed to an orchestrator (Claude Code, Codex, OpenCode, ...)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from mcp.server.mcpserver import MCPServer
 
 from .config import Settings
 from .manager import Manager, ManagerError
+from .permissions import trusted_summary
 from .store import TERMINAL
 
 
@@ -17,9 +18,21 @@ workflow is: spawn_agent for each independent piece of work, wait_for_agents,
 then get_result. Use continue_agent to send a follow-up to an agent's exact
 session. Agents run in the workspace you name and are independent processes.
 
-Jobs live only as long as this MCP server. When Claude Code exits the server,
-running jobs are cancelled. Do not spawn work you expect to outlive the
-session.
+Workers start with read and write access to their workspace only. Pass
+read_paths, write_paths, shell_allowlist, or auto_approve to narrow or extend
+that plan. Write paths also grant reads. The local owner's config.json `trusted`
+block sets the outer boundary; a coordinator request outside it is rejected.
+`auto_approve` defaults to true and only settles OpenCode permission prompts; it
+never overrides an explicit deny. These are OpenCode permission rules, not an OS
+sandbox: shell commands run with the host user's authority.
+
+If a worker is denied, ask it for the DENIED report (attempted operation,
+resource, necessity, minimum permission) and use continue_agent with revised
+permissions only when the additional grant is genuinely needed.
+
+Jobs live only as long as this MCP server. When the orchestrator exits the
+server, running jobs are cancelled. Do not spawn work you expect to outlive
+the session.
 """
 
 
@@ -39,7 +52,7 @@ def build_server(manager: Manager, settings: Settings) -> MCPServer:
     server = MCPServer(
         "relaygent",
         instructions=INSTRUCTIONS,
-        version="0.1.0",
+        version="0.2.0",
     )
 
     def guard(error: ManagerError) -> ValueError:
@@ -52,17 +65,35 @@ def build_server(manager: Manager, settings: Settings) -> MCPServer:
         label: str | None = None,
         workspace: str | None = None,
         timeout_seconds: int | None = None,
+        read_paths: list[str] | None = None,
+        write_paths: list[str] | None = None,
+        auto_approve: bool | None = None,
+        shell_allowlist: list[str] | None = None,
     ) -> dict[str, Any]:
         """Start a subagent in the background and return its job ID immediately.
 
         The prompt is delivered on stdin. `model` must be one of list_models.
-        `workspace` defaults to the configured default workspace. Use
-        wait_for_agents or get_result to collect the answer.
+        `workspace` defaults to the configured default workspace.
+
+        Permissions default to read and write for the workspace. `read_paths`
+        and `write_paths` are directory paths (absolute, or relative to the
+        workspace); write paths also grant reads. `shell_allowlist` is a list of
+        OpenCode shell command patterns such as "pytest *"; it is always capped
+        by the local owner's trusted.shell_allowlist. `auto_approve` defaults to
+        the local configuration (true unless changed) and only settles
+        OpenCode prompts; it never overrides an explicit deny. Requests outside
+        the trusted boundaries in config.json are rejected.
+
+        These are OpenCode permission rules, not an OS sandbox. A worker can
+        still use any shell command the local owner allows, and shell commands
+        run with the host user's authority.
         """
         try:
             return await manager.spawn(
                 prompt=prompt, model=model, label=label,
                 workspace=workspace, timeout_seconds=timeout_seconds,
+                read_paths=read_paths, write_paths=write_paths,
+                auto_approve=auto_approve, shell_allowlist=shell_allowlist,
             )
         except ManagerError as error:
             raise guard(error) from None
@@ -72,15 +103,28 @@ def build_server(manager: Manager, settings: Settings) -> MCPServer:
         agent_id: str,
         prompt: str,
         timeout_seconds: int | None = None,
+        read_paths: list[str] | None = None,
+        write_paths: list[str] | None = None,
+        auto_approve: bool | None = None,
+        shell_allowlist: list[str] | None = None,
     ) -> dict[str, Any]:
         """Send a follow-up prompt to a finished agent's exact provider session.
 
         The original agent must have reported a session ID. This starts a new
         job that reuses that session; the same session is never run twice at
         once.
+
+        Omitted permission arguments reuse the parent job's effective policy.
+        Supplying any of them requests a revised policy, which is validated
+        against the local trusted boundaries and recorded in job history. A
+        worker cannot authorize permissions; only the coordinator can.
         """
         try:
-            return await manager.continue_job(agent_id, prompt, timeout_seconds)
+            return await manager.continue_job(
+                agent_id, prompt, timeout_seconds,
+                read_paths=read_paths, write_paths=write_paths,
+                auto_approve=auto_approve, shell_allowlist=shell_allowlist,
+            )
         except ManagerError as error:
             raise guard(error) from None
 
@@ -176,7 +220,7 @@ def build_server(manager: Manager, settings: Settings) -> MCPServer:
 
     @server.tool()
     async def server_status() -> dict[str, Any]:
-        """Show Relaygent settings, running job count and startup reconciliation."""
+        """Show settings, trusted permission boundaries, running count and startup reconciliation."""
         return {
             "home": str(settings.home),
             "default_model": settings.default_model,
@@ -184,6 +228,7 @@ def build_server(manager: Manager, settings: Settings) -> MCPServer:
             "default_timeout_seconds": settings.default_timeout_seconds,
             "max_concurrent": settings.max_concurrent,
             "auto_approve": settings.auto_approve,
+            "trusted": trusted_summary(settings),
             "running": len(manager.tasks),
             "interrupted_on_startup": manager.interrupted,
             "logs_dir": str(settings.logs_dir),
